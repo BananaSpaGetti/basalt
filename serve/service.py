@@ -27,6 +27,8 @@ from serve.service_stream import ServiceStream
 from serve.service_think import ServiceThink, ThinkWatch, at_text_boundary, can_close_thinking, phase_sampling
 from serve.service_turn import ServiceTurn
 from serve.service_finish import ServiceFinish
+from serve import loop_log
+from serve.answer_watch import AnswerWatch
 
 
 # the parser's states while no block, or message, of the reply is open yet: thinking may still come first
@@ -104,6 +106,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking
+        answer_loop = ""
         wrap_up = None                                 # why the server closed the thinking itself: "budget" or "loop"
         answered = False                               # any content or tool event emitted (for block-structured dialects)
         call_start = None                              # first buffered call in this reply, across passes
@@ -229,6 +232,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     notified = False                    # `on_taken` has run: the engine has a token
                     watch = ThinkWatch()
+                    answer_watch = AnswerWatch(ids, self.tok.decode)
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
                     pass_hit_cap = False
@@ -419,7 +423,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 state0 = parser.state
                                 more_now = has_more is not None and has_more()
                                 think_stagnated = None
+                                answer_loop = answer_watch.token(t, piece) if state0 == "content" else ""
                                 if (more_now and len(pending_pieces) < 64
+                                        and not answer_loop
                                         and lp_channels is None
                                         and stops is None
                                         and not force
@@ -496,6 +502,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     yield "ping", None
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
+                                    break
+                                if answer_loop and parser.state == "content":
+                                    print(f"[server] answer {answer_loop}, ending it", flush=True)
+                                    finish = "stop"
                                     break
                                 if think_stagnated is None:
                                     think_stagnated = watch.stagnated(raw_piece, parser.state == "reasoning",
@@ -640,6 +650,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         unclosed = (hold.armed and not hold.calls and parser.state == "call"
                                     and finish == "stop" and stops is None and not pass_hit_cap and markup_retried is None)
                         if ((buffered or unclosed or (hold.armed and parser.state == "content")) and not cancel.is_set()
+                                and not answer_loop
                                 and not (wrap or opens or ended_thinking or resumed or quoted)
                                 and (stops is None or stops.hit is None)):
                             deferred_evs = cut(parser.finish())
@@ -786,6 +797,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         admitted=stamps.get("admitted"), kv_refused=kv_refused,
                         cut_thinking=finish == "length" and parser.state == "reasoning",
                         raw_ids=raw_ids if DEBUG else None)
+                    loop_log.note(self, ids, raw_ids, finish, cancel.is_set() or finish == "disconnect",
+                                  sampling, thinking, path, "answer_loop" if answer_loop else wrap_up)
                     self.monitor.note_timings(timings)
         finally:
             if emb:

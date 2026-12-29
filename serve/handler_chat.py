@@ -7,6 +7,7 @@ import uuid
 from contextlib import closing
 
 from serve.api import responses as responses_api
+from serve import local_bias
 from serve.api.responses import error_body as responses_error_body
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.engine.errors import EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
@@ -58,6 +59,7 @@ class ChatRoutes:
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
+        req[BIAS_KEY] = local_bias.default_for(req, messages, self.svc.engine) or req[BIAS_KEY]
         kw, commit_date = self._session_date_kw(kw, req, session)
         ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                              image_access=self._image_access())
@@ -305,6 +307,9 @@ class ChatRoutes:
         self._open_live("msg_" + uuid.uuid4().hex[:24], req, session)
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
+        bias = local_bias.default_for(req, messages, self.svc.engine)
+        if bias:
+            req[BIAS_KEY] = bias
         kw, commit_date = self._session_date_kw(kw, req, session)
         ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                              image_access=self._image_access())

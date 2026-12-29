@@ -1,9 +1,26 @@
 """The thinking of a reply: the loop watch, a pass's sampling, the cap a text prompt settles and the close that ends it."""
 from __future__ import annotations
 
+import os
+from collections import Counter, deque
+
+from serve.answer_watch import CopyWatch, copies_limit
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
 from serve.service_core import WRAP_SOFT_MAX, pass_effective
+
+
+CHANT_WINDOW = 1024
+CHANT_GRAM = 3
+COPY_WINDOW = 2048
+COPY_SHARE = 0.7
+
+
+def chant_floor() -> float:
+    try:
+        return float(os.environ.get("BASALT_THINK_NOVELTY", "0"))
+    except ValueError:
+        return 0.0
 
 
 def at_text_boundary(parser, detok) -> bool:
@@ -39,20 +56,60 @@ class ThinkWatch:
     def __init__(self):
         self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
         self.fences, self.carry = 0, ""         # ``` fences counted across token boundaries in reasoning
+        self.floor = chant_floor()
+        self.last = deque(maxlen=CHANT_GRAM)
+        self.grams = deque()
+        self.seen = Counter()
+        self.copied = CopyWatch(copies_limit("BASALT_THINK_COPIES"), COPY_WINDOW, COPY_SHARE, distinct=0)
 
     def token(self, t, reasoning: bool) -> None:
         """One generated token, read while the parser is (or is not) inside the thinking."""
         if reasoning:
             self.run_n = self.run_n + 1 if t == self.run_id else 1
             self.run_id = t
+            if self.floor:
+                self._gram(t)
+            if self.copied.copies:
+                self.copied.push(t)
         else:
             self.run_n = 0
+            self.reset_chant()
+
+    def _gram(self, t) -> None:
+        self.last.append(t)
+        if len(self.last) < CHANT_GRAM:
+            return
+        gram = tuple(self.last)
+        self.grams.append(gram)
+        self.seen[gram] += 1
+        if len(self.grams) > CHANT_WINDOW:
+            old = self.grams.popleft()
+            self.seen[old] -= 1
+            if not self.seen[old]:
+                del self.seen[old]
+
+    def chanting(self) -> str:
+        if self.copied.copies and self.copied.full():
+            return (f"copied the same passages {self.copied.copies} times or more "
+                    f"({round(100 * self.copied.high / COPY_WINDOW)}% of the last {COPY_WINDOW} tokens)")
+        if len(self.grams) < CHANT_WINDOW or len(self.seen) >= self.floor * CHANT_WINDOW:
+            return ""
+        share = round(100 * len(self.seen) / CHANT_WINDOW)
+        return f"repeated itself ({share}% new text in the last {CHANT_WINDOW} tokens)"
+
+    def reset_chant(self) -> None:
+        self.last.clear()
+        self.grams.clear()
+        self.seen.clear()
+        if self.copied.n:
+            self.copied.clear()
 
     def stagnated(self, piece: str, reasoning: bool, max_codeblocks: int) -> str:
         """Why the thinking has stalled on code blocks ("" when it has not) after this piece of text."""
         if not reasoning:
             self.reset_fences()
-        elif max_codeblocks and piece:
+            return ""
+        if max_codeblocks and piece:
             scan = self.carry + piece
             pos = 0
             while True:
@@ -65,7 +122,7 @@ class ThinkWatch:
             self.carry = rem[-2:] if rem.endswith("`") else ""
             if (self.fences // 2) >= max_codeblocks and (self.fences % 2) == 0:
                 return f"completed {self.fences // 2} code blocks"
-        return ""
+        return self.chanting()
 
     def reset_fences(self) -> None:
         self.fences, self.carry = 0, ""
