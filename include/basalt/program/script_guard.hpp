@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "basalt/program/loop_watch.hpp"
 #include "basalt/program/options.hpp"
 
 namespace basalt::program {
@@ -83,6 +84,14 @@ public:
 
     /// Advances the trailing incomplete UTF-8 buffer `pending[0..pending_len)` across `token_bytes(id)`.
     void advance_pending_utf8(uint8_t pending[4], uint8_t& pending_len, int32_t id) const;
+    bool starts_lower_latin(int32_t id) const {
+        return id >= 0 && (size_t) id < lower_start_.size() && lower_start_[(size_t) id] != 0;
+    }
+
+    uint32_t extend_tail(uint32_t tail, int32_t id) const;
+
+    void add_glue_penalty(const std::vector<int32_t>& allowed, std::vector<float>& out) const;
+    std::vector<int32_t> lower_latin_ids(const int64_t* ids, size_t n) const;
 
     /// Bitwise OR of ScriptMask bits across `ids[0..n)`.
     uint16_t prompt_scripts(const int64_t* ids, size_t n) const;
@@ -101,11 +110,15 @@ public:
 
 private:
     static constexpr size_t kMaxCachedBiases = 64;
+    void index_token(size_t i, const std::string& b);
     std::vector<uint16_t> scripts_;
     std::vector<uint8_t> marks_;
     std::vector<uint8_t> utf8_flags_;
     std::string byte_pool_;
     std::vector<uint32_t> byte_offsets_;
+    std::vector<uint8_t> lower_start_;
+    std::vector<uint8_t> tail_len_;
+    std::vector<uint32_t> tails_;
     mutable std::mutex mu_;
     mutable std::unordered_map<uint32_t, std::shared_ptr<const std::vector<float>>> bias_cache_;
 };
@@ -119,11 +132,21 @@ struct ScriptGuard {
     bool latin_mode = false;   ///< ban-latin: Latin inside inline code and fences is allowed
     bool fence_open = false;
     bool inline_open = false;
+    bool thai_glue = false;
+    uint32_t tail = 0;
     uint16_t banned_mask = 0;
     int emitted_pos = 0;
     uint8_t utf8_len = 0;
     uint8_t utf8_buf[4]{};
     std::array<int, kNumGuardedScripts> last_hit_pos{};
+    std::vector<int32_t> glue_allowed;
+    LoopWatch loop;
+
+    bool after_thai() const { return (tail & 0xFFFEC0u) == 0xE0B880u; }
+    bool glued(const ScriptVocab* sv, int32_t tok) const {
+        return thai_glue && after_thai() && sv->starts_lower_latin(tok) &&
+               !std::binary_search(glue_allowed.begin(), glue_allowed.end(), tok);
+    }
 
     void begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv, const int64_t* prompt, size_t n_prompt,
                uint16_t extra_allowed = 0);
@@ -153,7 +176,7 @@ struct ScriptGuard {
     bool check_window(const ScriptVocab* sv, int32_t* out, int first, int& emit_a, int& a, int max_emit,
                       const std::vector<int64_t>& eos_ids, const std::vector<float>& req_bias,
                       ResampleFn&& resample) {
-        if (!on || banned_mask == 0 || sv == nullptr || sv->empty()) return true;
+        if (!on || (banned_mask == 0 && !thai_glue) || sv == nullptr || sv->empty()) return true;
         const int limit = std::min(emit_a, max_emit - 1);
         int miss = -1;
         for (int i = first; i <= limit; ++i) {

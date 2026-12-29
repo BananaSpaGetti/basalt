@@ -237,11 +237,50 @@ uint16_t classify_utf8_scripts(std::string_view text) {
     return mask;
 }
 
+void ScriptVocab::index_token(size_t i, const std::string& b) {
+    if (b.empty()) return;
+    lower_start_[i] = b[0] >= 'a' && b[0] <= 'z' ? 1 : 0;
+    const size_t n = std::min<size_t>(b.size(), 3);
+    uint32_t t = 0;
+    for (size_t k = b.size() - n; k < b.size(); ++k) t = (t << 8) | (uint8_t) b[k];
+    tails_[i] = t;
+    tail_len_[i] = (uint8_t) n;
+}
+
+uint32_t ScriptVocab::extend_tail(uint32_t tail, int32_t id) const {
+    if (id < 0 || (size_t) id >= tails_.size()) return 0;
+    const uint32_t n = tail_len_[(size_t) id];
+    if (n == 0) return 0;
+    return ((tail << (8 * n)) | tails_[(size_t) id]) & 0xFFFFFFu;
+}
+
+std::vector<int32_t> ScriptVocab::lower_latin_ids(const int64_t* ids, size_t n) const {
+    std::vector<int32_t> out;
+    for (size_t i = 0; ids != nullptr && i < n; ++i) {
+        if (ids[i] >= 0 && (size_t) ids[i] < lower_start_.size() && starts_lower_latin((int32_t) ids[i]))
+            out.push_back((int32_t) ids[i]);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+void ScriptVocab::add_glue_penalty(const std::vector<int32_t>& allowed, std::vector<float>& out) const {
+    if (out.size() < lower_start_.size()) out.resize(lower_start_.size(), 0.0f);
+    for (size_t i = 0; i < lower_start_.size(); ++i) {
+        if (lower_start_[i] != 0 && !std::binary_search(allowed.begin(), allowed.end(), (int32_t) i))
+            out[i] += kAutoPenalty;
+    }
+}
+
 void ScriptVocab::build(const std::vector<std::string>& token_bytes, const std::vector<int32_t>& end_ids) {
     const size_t n = token_bytes.size();
     scripts_.assign(n, 0);
     marks_.assign(n, 0);
     utf8_flags_.assign(n, 0);
+    lower_start_.assign(n, 0);
+    tail_len_.assign(n, 0);
+    tails_.assign(n, 0);
     std::vector<uint8_t> is_end(n, 0);
     for (int32_t e : end_ids) {
         if (e >= 0 && (size_t) e < n) is_end[(size_t) e] = 1;
@@ -262,6 +301,7 @@ void ScriptVocab::build(const std::vector<std::string>& token_bytes, const std::
             byte_pool_.append(b);
         }
         mark_token(b, marks_[i], utf8_flags_[i]);
+        index_token(i, b);
     }
     byte_offsets_[n] = (uint32_t) byte_pool_.size();
 }
@@ -271,6 +311,9 @@ void ScriptVocab::build(const grammar::Vocab& vocab) {
     scripts_.assign(n, 0);
     marks_.assign(n, 0);
     utf8_flags_.assign(n, 0);
+    lower_start_.assign(n, 0);
+    tail_len_.assign(n, 0);
+    tails_.assign(n, 0);
     std::vector<uint8_t> is_end(n, 0);
     for (int32_t e : vocab.end_ids()) {
         if (e >= 0 && (size_t) e < n) is_end[(size_t) e] = 1;
@@ -291,6 +334,7 @@ void ScriptVocab::build(const grammar::Vocab& vocab) {
             byte_pool_.append(b);
         }
         mark_token(b, marks_[i], utf8_flags_[i]);
+        index_token(i, b);
     }
     byte_offsets_[n] = (uint32_t) byte_pool_.size();
 }
@@ -439,6 +483,10 @@ void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv,
     latin_mode = false;
     fence_open = false;
     inline_open = false;
+    thai_glue = false;
+    tail = 0;
+    glue_allowed.clear();
+    loop = LoopWatch{};
     banned_mask = 0;
     emitted_pos = 0;
     utf8_len = 0;
@@ -465,7 +513,10 @@ void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv,
     uint16_t allowed = pmask & kAllGuardedScripts;
     if ((pmask & kScriptKana) != 0) allowed |= kScriptCJK;  // Japanese uses Kanji alongside Kana
     banned_mask = (uint16_t) (kAllGuardedScripts & ~allowed);
-    on = banned_mask != 0;
+    thai_glue = true;
+    glue_allowed = sv->lower_latin_ids(prompt, n_prompt);
+    loop.begin(prompt, n_prompt);
+    on = true;
 }
 
 std::string_view ScriptVocab::token_bytes(int32_t id) const {
@@ -476,7 +527,8 @@ std::string_view ScriptVocab::token_bytes(int32_t id) const {
 }
 
 bool ScriptGuard::accept_token(const ScriptVocab* sv, int32_t tok) {
-    if (!on || banned_mask == 0 || sv == nullptr || sv->empty()) return true;
+    if (!on || (banned_mask == 0 && !thai_glue) || sv == nullptr || sv->empty()) return true;
+    if (glued(sv, tok) || loop.hit(sv, tok)) return false;
     bool in_code = false;
     if (latin_mode) {
         const uint8_t mk = sv->token_marks(tok);
@@ -516,11 +568,13 @@ bool ScriptGuard::accept_token(const ScriptVocab* sv, int32_t tok) {
                     last_hit_pos[(size_t) b] = hit_pos;
                 }
             }
-            if (banned_mask == 0) on = false;
+            if (banned_mask == 0 && !thai_glue) on = false;
             if (unlocked_here && (orig_bits & banned_mask) == 0) {
                 if (utf8_len > 0 || (sv->utf8_flags(tok) & ScriptVocab::kUtf8EndsIncomplete) != 0)
                     sv->advance_pending_utf8(utf8_buf, utf8_len, tok);
                 ++emitted_pos;
+                tail = sv->extend_tail(tail, tok);
+                loop.push(sv, tok);
                 return true;
             }
         }
@@ -529,6 +583,8 @@ bool ScriptGuard::accept_token(const ScriptVocab* sv, int32_t tok) {
     if (utf8_len > 0 || (sv->utf8_flags(tok) & ScriptVocab::kUtf8EndsIncomplete) != 0)
         sv->advance_pending_utf8(utf8_buf, utf8_len, tok);
     ++emitted_pos;
+    tail = sv->extend_tail(tail, tok);
+    loop.push(sv, tok);
     return true;
 }
 
@@ -542,27 +598,34 @@ void ScriptGuard::advance_token(const ScriptVocab* sv, int32_t tok) {
     if (utf8_len > 0 || (sv->utf8_flags(tok) & ScriptVocab::kUtf8EndsIncomplete) != 0)
         sv->advance_pending_utf8(utf8_buf, utf8_len, tok);
     ++emitted_pos;
+    tail = sv->extend_tail(tail, tok);
+    loop.push(sv, tok);
 }
 
 bool ScriptGuard::redraw_bias(const ScriptVocab* sv, const std::vector<float>& req_bias,
                               std::shared_ptr<const std::vector<float>>& shared_out, std::vector<float>& scratch_out,
                               const std::vector<float>*& bias_out) const {
-    if (!on || banned_mask == 0 || sv == nullptr || sv->empty() ||
+    const bool glue = thai_glue && after_thai();
+    const bool looping = loop.active(sv);
+    if (!on || (banned_mask == 0 && !glue && !looping) || sv == nullptr || sv->empty() ||
         (latin_mode && (fence_open || inline_open))) {
         bias_out = &req_bias;
         return false;
     }
     if (utf8_len > 0) {
         sv->pending_utf8_bias(utf8_buf, utf8_len, req_bias, banned_mask, hard_ban, scratch_out);
+        if (looping) loop.penalize(loop.period(sv), sv->size(), scratch_out);
         bias_out = &scratch_out;
         return true;
     }
-    if (req_bias.empty()) {
+    if (req_bias.empty() && !glue && !looping) {
         shared_out = sv->bias(banned_mask, hard_ban);
         bias_out = shared_out.get();
         return true;
     }
     sv->combined_bias(req_bias, banned_mask, hard_ban, scratch_out);
+    if (glue) sv->add_glue_penalty(glue_allowed, scratch_out);
+    if (looping) loop.penalize(loop.period(sv), sv->size(), scratch_out);
     bias_out = &scratch_out;
     return true;
 }

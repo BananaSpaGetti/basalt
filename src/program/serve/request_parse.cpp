@@ -308,6 +308,18 @@ Flow Request::parse() {
     }
     script_guard.begin(req_script_filter, runtime_.script_vocab.get(), ids.data() + sg_start, ids.size() - sg_start,
                        extra_scripts);
+    if (script_guard.loop.on) {
+        size_t reply_start = ids.size();
+        for (size_t i = sg_start; runtime_.o.turn_token >= 0 && runtime_.o.reply_role_token >= 0 && i + 1 < ids.size(); ++i) {
+            if (ids[i] != runtime_.o.turn_token || ids[i + 1] != runtime_.o.reply_role_token) continue;
+            reply_start = i;
+            break;
+        }
+        const auto& tags = runtime_.grammar_vocab;
+        script_guard.loop.begin(ids.data() + sg_start, reply_start - sg_start);
+        script_guard.loop.set_reply(ids.data() + reply_start, ids.size() - reply_start, tags ? tags->think_open : -1,
+                                    tags ? tags->think_close : -1, runtime_.o.eos_ids);
+    }
 
     grammar_resamples = 0;
     grammar_dead = false;

@@ -68,7 +68,7 @@ WindowGuardStatus check_window_guards(
         const int scan_rows = scan_end(scan_from, a);
         if (scan_from >= scan_rows) break;
 
-        const bool sg_active = script_guard.on && script_guard.banned_mask != 0 &&
+        const bool sg_active = script_guard.on && (script_guard.banned_mask != 0 || script_guard.thai_glue) &&
                                script_vocab != nullptr && !script_vocab->empty();
         int smiss = -1;
         ScriptGuard sg_next = script_guard;

@@ -537,6 +537,150 @@ void test_prefix_primitives() {
           "closing backtick re-enables ban-latin redraw_bias");
 }
 
+void test_thai_glue() {
+    std::vector<std::string> bytes = {"ไทย", "show", " show", "Show", "config", "\xE0\xB8", "\x81", "。", "<e>", "12"};
+    ScriptVocab sv;
+    sv.build(bytes, {8});
+    const std::vector<int64_t> eos = {8};
+    const std::vector<float> none;
+    const int64_t th_prompt[] = {0, 4};
+    ScriptGuard g;
+    int calls = 0;
+    std::vector<float> seen;
+    auto run = [&](std::vector<int32_t> out, const std::vector<float>& req = {}) {
+        g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, th_prompt, 2);
+        int emit_a = (int) out.size() - 1, a = emit_a;
+        calls = 0;
+        g.check_window(&sv, out.data(), 0, emit_a, a, 16, eos, req,
+                       [&](int, const std::vector<float>& b, int32_t& t) { ++calls; seen = b; t = 0; return true; });
+        out.resize((size_t) emit_a + 1);
+        return out;
+    };
+    check(run({0, 1, 0}) == std::vector<int32_t>({0, 0}) && calls == 1, "lowercase Latin glued to Thai is redrawn");
+    check(seen[1] == -10.0f && seen[2] == 0.0f && seen[3] == 0.0f && seen[4] == 0.0f && seen[0] == 0.0f,
+          "only glued lowercase tokens absent from the prompt are penalised");
+    run({0, 1}, std::vector<float>(bytes.size(), 1.0f));
+    check(seen[1] == -9.0f && seen[2] == 1.0f, "the request bias is kept");
+    run({0, 2, 1});
+    check(calls == 0, "spaced Latin and its continuation are kept");
+    run({0, 3});
+    check(calls == 0, "a capitalised name after Thai is kept");
+    run({0, 4});
+    check(calls == 0, "a word from the prompt is kept");
+    run({1, 1, 9, 1});
+    check(calls == 0, "Latin after Latin or digits is kept");
+    check(run({5, 6, 1}) == std::vector<int32_t>({5, 6, 0}) && calls == 1, "a Thai letter split over two tokens counts");
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, th_prompt, 2);
+    int32_t w1[] = {0}, w2[] = {1};
+    int e1 = 0, a1 = 0, e2 = 0, a2 = 0;
+    calls = 0;
+    auto redraw = [&](int, const std::vector<float>&, int32_t& t) { ++calls; t = 2; return true; };
+    g.check_window(&sv, w1, 0, e1, a1, 16, eos, none, redraw);
+    g.check_window(&sv, w2, 0, e2, a2, 16, eos, none, redraw);
+    check(calls == 1 && w2[0] == 2, "the Thai tail carries over to the next window");
+    g.begin(CommonOptions::ScriptFilter::ban_cjk, &sv, th_prompt, 2);
+    check(!g.thai_glue, "ban-cjk leaves glued Latin alone");
+}
+
+void test_loop_break() {
+    std::vector<std::string> bytes = {"ok", "up", "+", "u", " ", "<e>", "。", "ha"};
+    ScriptVocab sv;
+    sv.build(bytes, {5});
+    const std::vector<int64_t> eos = {5};
+    const std::vector<float> none;
+    const int64_t prompt[] = {7, 4, 6};
+    std::vector<float> seen;
+    std::vector<std::string> many = bytes;
+    many.push_back("0");
+    many.push_back(",");
+    for (int k = 0; k < 40; ++k) many.push_back(" W" + std::string(1, (char) ('A' + k % 26)) + std::string(1, (char) ('A' + k / 26)));
+    ScriptVocab wide;
+    wide.build(many, {5});
+    auto first_break = [&](ScriptGuard& g, const std::vector<int32_t>& unit, int n) {
+        for (int i = 0; i < n; ++i) {
+            int32_t w[] = {unit[(size_t) i % unit.size()]};
+            int emit_a = 0, a = 0;
+            bool redrawn = false;
+            g.check_window(&wide, w, 0, emit_a, a, 1 << 30, eos, none,
+                           [&](int, const std::vector<float>& b, int32_t& t) { redrawn = true; seen = b; t = 0; return true; });
+            if (redrawn) return i;
+        }
+        return -1;
+    };
+    ScriptGuard g;
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, prompt, 3);
+    check(g.banned_mask != 0 || g.thai_glue, "auto mode is on");
+    check(first_break(g, {1}, 1000) == 129, "one token repeated is broken after 128 repeats");
+    check(seen.size() == many.size() && seen[1] == -30.0f && seen[0] == 0.0f, "only the looping token is penalised");
+    check(first_break(g, {1}, 1000) == 25, "the same request breaks the next loop sooner");
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, prompt, 3);
+    check(first_break(g, {2, 3}, 1000) == 130, "a two-token loop is broken");
+    check(seen[2] == -30.0f && seen[3] == -30.0f, "every token of the unit is penalised");
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, prompt, 3);
+    check(first_break(g, {2, 4}, 1000) == 130, "a space in the prompt does not excuse a loop");
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, prompt, 3);
+    check(first_break(g, {7, 4}, 1500) == -1, "a word the user wrote may repeat");
+    check(first_break(g, {7, 4}, 4000) >= 0, "a repeated prompt word still ends in time");
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, prompt, 3);
+    check(first_break(g, {0, 1, 2, 3, 0, 1, 2, 4, 3}, 3000) == -1, "a nine-token cycle is left alone");
+    std::vector<int32_t> batch(200, 1);
+    int emit_a = 199, a = 199, calls = 0;
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, prompt, 3);
+    g.check_window(&sv, batch.data(), 0, emit_a, a, 1000, eos, none,
+                   [&](int, const std::vector<float>&, int32_t& t) { ++calls; t = 0; return true; });
+    check(calls == 1 && emit_a == 129 && batch[129] == 0, "a loop inside one window is cut at the break");
+    auto stubborn = [&](ScriptGuard& s, int32_t open, int32_t close, const std::vector<int64_t>& reply, int& tokens) {
+        s.begin(CommonOptions::ScriptFilter::auto_mode, &sv, prompt, 3);
+        s.loop.set_reply(reply.data(), reply.size(), open, close, eos);
+        int32_t ended = -1;
+        for (tokens = 0; tokens < 5000 && ended < 0; ++tokens) {
+            int32_t w[] = {1};
+            int e = 0, b = 0;
+            s.check_window(&sv, w, 0, e, b, 1 << 30, eos, none, [&](int, const std::vector<float>& bias, int32_t& t) {
+                t = 0;
+                for (size_t k = 0; k < bias.size(); ++k) if (bias[k] >= 100.0f) t = ended = (int32_t) k;
+                return true;
+            });
+        }
+        return ended;
+    };
+    int used = 0;
+    check(stubborn(g, -1, -1, {}, used) == 5 && used < 300, "a model that keeps looping is made to end");
+    check(stubborn(g, 3, 7, {3}, used) == 7 && used < 300, "inside thinking the loop ends the thinking, not the reply");
+    check(!g.loop.thinking && g.loop.breaks == 0, "the answer after the thinking starts clean");
+    check(stubborn(g, 3, 7, {3, 7}, used) == 5, "thinking closed in the prompt: the reply ends");
+    auto after_break = [&](const std::vector<int32_t>& cycle, const std::vector<int64_t>& reply, int limit) {
+        g.begin(CommonOptions::ScriptFilter::auto_mode, &wide, prompt, 3);
+        g.loop.set_reply(reply.data(), reply.size(), 3, 7, eos);
+        for (int i = 0; i < limit; ++i) {
+            const bool looping = i < 130;
+            int32_t w[] = {looping ? 1 : cycle[(size_t) i % cycle.size()]};
+            int e = 0, b = 0;
+            int32_t ended = -1;
+            g.check_window(&wide, w, 0, e, b, 1 << 30, eos, none, [&](int, const std::vector<float>& bias, int32_t& t) {
+                t = 0;
+                for (size_t k = 0; k < bias.size(); ++k) if (bias[k] >= 100.0f) t = ended = (int32_t) k;
+                return true;
+            });
+            if (ended >= 0) return ended * 10000 + i;
+        }
+        return -1;
+    };
+    std::vector<int32_t> noisy, text;
+    for (int k = 0; k < 97; ++k) noisy.push_back(10 + (k * k) % 11);
+    for (int k = 0; k < 97; ++k) text.push_back(10 + k % 40);
+    check(after_break(noisy, {}, 400) / 10000 == 5 && after_break(noisy, {}, 400) % 10000 < 250,
+          "an inexact loop after a break ends the reply");
+    check(after_break(noisy, {3}, 400) / 10000 == 7, "an inexact loop in the thinking ends the thinking");
+    check(after_break(text, {}, 3000) == -1, "normal text after a break goes on");
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &wide, prompt, 3);
+    check(first_break(g, noisy, 2000) == -1, "few distinct tokens without a loop are left alone");
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &wide, prompt, 3);
+    check(first_break(g, {8, 9}, 1500) == -1, "a long list of zeros is data, not a loop");
+    g.begin(CommonOptions::ScriptFilter::ban_cjk, &sv, prompt, 3);
+    check(first_break(g, {1}, 1000) == -1, "ban-cjk leaves loops alone");
+}
+
 }  // namespace
 
 int main() {
@@ -548,6 +692,8 @@ int main() {
     test_ban_latin();
     test_pending_utf8_guard();
     test_prefix_primitives();
+    test_thai_glue();
+    test_loop_break();
     if (g_fail == 0) std::printf("script_guard_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }
