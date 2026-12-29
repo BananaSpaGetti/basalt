@@ -691,7 +691,7 @@ def main():
         return
     if a.checkpoint and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "deepseek_v41":
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run or a.drafter \
-                or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 or a.head_i8 or a.dense_i8 \
+                or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 or a.nvfp4_parts or a.head_i8 or a.dense_i8 \
                 or a.ple_q or a.expert_stats or a.compat_bf16 or a.no_vision or a.sections_from:
             ap.error("a DeepSeek-V4.1 --checkpoint takes only --out, --name, --stream-shards, --workers and --force")
         import checkpoint_deepseek41 as D
@@ -727,6 +727,8 @@ def main():
             ap.error(f"missing input: {a.checkpoint}")
         if a.experts_mxfp8 and not qwen4 and checkpoint_model_type(Path(a.checkpoint)) != "gemma4":
             ap.error("--experts-mxfp8 goes with a gemma4 or Qwen4 MoE checkpoint")
+        if a.nvfp4_parts and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
+            ap.error("--nvfp4-parts goes with a gemma4 --checkpoint")
         if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
             ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):

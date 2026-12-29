@@ -69,6 +69,7 @@ struct Shared {
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xr = nullptr, *xn = nullptr;   // [R][E]
     float *q = nullptr, *k = nullptr, *v = nullptr, *qp = nullptr;                      // [R][qmax] / [R][kmax]
     float *g = nullptr, *u = nullptr;                                                   // [R][n_ff_pad]
+    float *ple = nullptr, *pproj = nullptr, *pg = nullptr;
     void* act = nullptr;                                                                // wgemm activations
     wg::Workspace ws;   // the NVFP4 MLP products' split-K sums (FP8 products take none: the drafters' chains never touch it)
     float *rlog = nullptr, *rw = nullptr;

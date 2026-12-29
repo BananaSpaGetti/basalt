@@ -59,13 +59,18 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     // (AttnPrompt::planes) over the run from k_ to act_'s end. While it runs the preparation has read the projections k_
     // and v_ hold, the products have read act_, and g_ and u_ are not written yet; its own rows, q_ and qp_, lie before k_.
     if (c.base) planes_ = k_, plane_bytes_ = (size_t) (c.base + c.at - reinterpret_cast<uint8_t*>(k_));
-    if (mlp_nvfp4) a4m_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, (size_t) F))), gsm_ = c.take<float>(C);
+    if (mlp_nvfp4) a4m_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F}))), gsm_ = c.take<float>(C);
     size_t one = 0;   // a full layer's cache cell whose keys are its values, where they take context-wide buffers
     if (kv != KvType::F8)
         for (int l = 0; l < g.n_layers; ++l)
             if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
     k16_ = one ? c.take<uint16_t>((size_t) context * one) : nullptr;
     v16_ = one && kv != KvType::F16 ? c.take<uint16_t>((size_t) context * one) : nullptr;
+    if (g.n_ple > 0) {
+        const size_t W = (size_t) g.ple_width();
+        ple_ = c.take<float>(C * W), pg_ = c.take<float>(C * (size_t) g.n_ple);
+        pproj_ = W <= 2 * (size_t) F ? g_ : c.take<float>(C * W);
+    }
     if (!g.moe()) return;
     const size_t NE = (size_t) g.n_expert, P = C * (size_t) g.n_used, Fe = (size_t) g.n_ff_exp;
     tabs_ = c.take<unsigned long long>((size_t) g.n_layers * NE);
@@ -344,13 +349,38 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     const Geometry& g = m_->geo();
     stage(tokens, rows, pos0, st);
     embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
+    ple_inputs(rows, st);
     layers(rows, pos0, false, caches, st, paced);
 }
 
 void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
     stage(nullptr, rows, pos0, st);
     cudaMemcpyAsync(x_, emb, (size_t) rows * m_->geo().n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
+    if (m_->geo().n_ple > 0) {
+        cudaMemsetAsync(io_, 0, (size_t) rows * 4, st);
+        ple_inputs(rows, st);
+    }
     layers(rows, pos0, true, caches, st);
+}
+
+void PromptPath::product(const Mat& w, const float* x, int rows, float* dst, cudaStream_t st) {
+    if (w.fmt == bk::wgemm::Format::Nvfp4) {
+        fp4d::quantize(x, rows, w.K, w.K, a4m_, gsm_, st);
+        fp4d::product(w.w, w.scale, w.rows, w.K, a4m_, gsm_, rows, dst, w.rows, false, st);
+    } else {
+        fp8::quantize(x, rows, w.K, w.K, act_, st);
+        fp8::gemm(w.w, w.rows, w.K, w.scale, act_, rows, dst, w.rows, fp8::Epilogue::Store, st);
+    }
+}
+
+void PromptPath::ple_inputs(int rows, cudaStream_t st) {
+    const Gemma4Model& m = *m_;
+    const Geometry& g = m.geo();
+    if (g.n_ple <= 0) return;
+    const int E = g.n_embd;
+    product(m.ple_model_proj(), x_, rows, pproj_, st);
+    ple_combine(m.ple_table(), io_, pproj_, m.ple_proj_norm(), rows, g.n_layers, g.n_ple, std::sqrt((float) g.n_ple),
+                1.0f / std::sqrt((float) E), g.rms_eps, ple_, st);
 }
 
 void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
@@ -373,18 +403,30 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
         // attention
-        fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
+        const bool a4 = w.q.fmt == bk::wgemm::Format::Nvfp4;
+        if (!a4) fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
         const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
                                      {w.v.w, w.v.rows, w.v.scale, v_, kd}};
-        fp8::gemm_segmented(qkv, s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        const bool own = g.has_kv(l);
+        const int nq = !own ? 1 : s.one ? 2 : 3;
+        if (a4) {
+            fp4d::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
+            for (int i = 0; i < nq; ++i)
+                fp4d::product(qkv[i].w, qkv[i].w_scale, qkv[i].rows, E, a4m_, gsm_, rows, static_cast<float*>(qkv[i].dst),
+                              qkv[i].ld_dst, false, st);
+        } else {
+            fp8::gemm_segmented(qkv, nq, E, act_, rows, fp8::Epilogue::Store, st);
+        }
+        const LayerWeights& kw = m.layer(g.kv_source(l));
         Prep p;
         p.q = q_, p.k = k_, p.v = v_, p.ldq = qd, p.ldk = kd, p.ldv = kd, p.pos = pos;
         p.q_norm = w.q_norm, p.k_norm = w.k_norm, p.rope = w.rope, p.eps = eps, p.sh = s, p.kv_type = m.kv_type();
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
+        p.q_only = !own;
         attn_prep(p, rows, st);
         AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
+        a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = kw.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
         a.kv = caches[(size_t) l];
         if (s.one && k16_) {   // its keys rotated once into fp16, read in place with the values
             const bool unpack_v = m.kv_type() != KvType::F16;
@@ -397,8 +439,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         }
         a.out = q_;   // the projections are spent
         attn_prompt(a, rows, st);
-        fp8::quantize(q_, rows, qd, qd, act_, st);
-        fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
+        product(w.o, q_, rows, tmp_, st);
         add_norm(x_, tmp_, w.post_attn, eps, rows, E, st);
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = eps;
@@ -452,7 +493,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
         // the dense MLP runs concurrently on st while routed MoE executes on moe_
-        if (m.mlp_nvfp4()) {
+        if (w.gate.fmt == bk::wgemm::Format::Nvfp4) {
             fp4d::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, a4m_, gsm_, nullptr, st);
             fp4d::product(w.gate.w, w.gate.scale, F, E, a4m_, gsm_, rows, g_, F, false, st);
             fp4d::product(w.up.w, w.up.scale, F, E, a4m_, gsm_, rows, u_, F, false, st);
@@ -476,6 +517,16 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fp8::gemm(w.down.w, E, F, w.down.scale, act_, rows, mlp_, E, fp8::Epilogue::Store, st);
         }
         if (g.moe()) cudaStreamWaitEvent(st, join_ev_, 0);
+        if (g.n_ple > 0) {
+            const int P = g.n_ple;
+            FfnEnd f1 = fe;
+            f1.scalar = m.ones();
+            ffn_end(f1, rows, E, st);
+            product(w.ple_gate, x_, rows, pg_, st);
+            gelu_mul(pg_, ple_ + (size_t) l * rows * P, rows, P, P, P, pg_, st);
+            product(w.ple_proj, pg_, rows, tmp_, st);
+            fe.mlp = tmp_, fe.n_post = w.ple_norm;
+        }
         ffn_end(fe, rows, E, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }

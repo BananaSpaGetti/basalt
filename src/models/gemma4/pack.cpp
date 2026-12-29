@@ -73,6 +73,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         d.draft_tokens = (int) num("assistant.draft_tokens");
         d.swa = bools(k("assistant.attention.sliding_window_pattern"));
     }
+    if (const Json* j = opt("embedding_length_per_layer_input"); j && j->is_number()) g.n_ple = (int) j->num();
+    if (const Json* j = opt("attention.shared_kv_layers"); j && j->is_number()) g.n_shared = (int) j->num();
     if (const Json* t = kv->get("tokenizer.ggml.tokens")) g.n_vocab = (int) t->count;
     if (!missing.empty()) {
         err = path + ": meta.gguf_kv lacks " + missing;
@@ -95,6 +97,26 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
     if (g.moe() && (g.n_expert > 256 || g.n_used > 16 || g.n_ff_exp % 64)) {
         err = path + ": a Gemma 4 expert layout this engine does not run (up to 256 experts, 16 a token, widths of 64s)";
+        return false;
+    }
+    if (g.n_ple < 0 || g.n_ple % 128 || (g.n_ple > 0 && g.moe())) {
+        err = path + ": per-layer inputs this engine does not run (widths of 128s, no experts beside them)";
+        return false;
+    }
+    if (g.n_shared != 0 && (g.n_shared < 0 || g.n_shared > g.n_layers - 2)) {
+        err = path + ": attention.shared_kv_layers out of range";
+        return false;
+    }
+    for (int l = g.first_shared(); l < g.n_layers; ++l) {
+        const int src = g.kv_source(l);
+        const LayerShape a = g.shape(l), b = g.shape(src);
+        if (src < 0 || g.swa[(size_t) src] != g.swa[(size_t) l] || a.hd != b.hd || a.n_kv != b.n_kv || a.one != b.one) {
+            err = path + ": layer " + std::to_string(l) + " shares the caches of a layer of another shape";
+            return false;
+        }
+    }
+    if (g.n_shared > 0 && g.drafter.present) {
+        err = path + ": a drafter beside shared caches";
         return false;
     }
     if (g.drafter.present && ((int) g.drafter.swa.size() != g.drafter.n_layers || g.drafter.n_embd % 128)) {

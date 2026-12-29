@@ -148,6 +148,8 @@ def model_config_kv(ck: C.Checkpoint, drafter: C.Checkpoint | None, name: str | 
         A + "rope.partial_rotary_factor": C.f32(full_r.get("partial_rotary_factor", 1.0)),
         A + "final_logit_softcapping": C.f32(tc["final_logit_softcapping"]),
         A + "image_token_id": int(c["image_token_id"]),
+        A + "embedding_length_per_layer_input": int(tc.get("hidden_size_per_layer_input") or 0),
+        A + "attention.shared_kv_layers": int(tc.get("num_kv_shared_layers") or 0),
         "general.file_type": 40,
         "general.quantization_version": 2,
     })

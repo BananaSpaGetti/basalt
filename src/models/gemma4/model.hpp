@@ -22,7 +22,7 @@ namespace basalt::models::gemma4 {
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 2048;
+constexpr int kChunk = 1024;
 
 /// A projection [rows][K]: FP8 E4M3 codes, or NVFP4 planes (kernels/nvfp4_planes.hpp), and its device FP32 scale (per
 /// matrix, or per row for the FP8 head).
@@ -39,6 +39,8 @@ struct LayerWeights {
     const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr;
     const float *ffn_norm = nullptr, *post_ffw = nullptr, *scalar = nullptr;
     Mat q, k, v, o, gate, up, down;       ///< v empty on a layer whose keys are its values; the MLP's three FP8 or NVFP4
+    Mat ple_gate, ple_proj;
+    const float* ple_norm = nullptr;
     // the experts (a layer with experts; core::ExpertTier keeps their blobs, experts.hpp their tables)
     const float *post_ffw1 = nullptr, *post_ffw2 = nullptr, *pre_ffw2 = nullptr;
     const float* router = nullptr;        ///< F32 [n_expert][n_embd], its input scale folded in
@@ -93,6 +95,9 @@ public:
     bool mxfp8_experts() const { return mxfp8_experts_; }   ///< some layer's experts are MXFP8
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
+    const uint16_t* ple_table() const { return ple_dev_; }
+    const Mat& ple_model_proj() const { return ple_proj_; }
+    const float* ple_proj_norm() const { return ple_proj_norm_; }
     const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
     const float* output_norm() const { return output_norm_; }
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
@@ -169,7 +174,7 @@ private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     /// An FP8 matrix, or with `nvfp4` an NVFP4-planes one; its bytes added to `bytes`.
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
-             bool per_row = false, bool nvfp4 = false);
+             bool per_row = false);
     void* device_buf(uint64_t bytes);
 
     Pack pack_;
@@ -179,6 +184,10 @@ private:
     std::vector<void*> dev_;                 ///< every device allocation, freed with the model
     uint16_t* embd_host_ = nullptr;          ///< pinned, mapped
     uint16_t* embd_dev_ = nullptr;
+    uint16_t* ple_host_ = nullptr;
+    uint16_t* ple_dev_ = nullptr;
+    Mat ple_proj_;
+    const float* ple_proj_norm_ = nullptr;
     Mat head_;
     float* output_norm_ = nullptr;
     float* ones_ = nullptr;
@@ -220,6 +229,7 @@ uint64_t pool_fixed_bytes(const Geometry& g, bool drafter);
 /// reaches, in whole granules of `gran`; the expert tier, opened after it, keeps its least placement.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int64_t context, int sessions, uint64_t gran);
 /// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
-void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets);
+void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t R, size_t& partial, size_t& tickets);
+bool any_nvfp4(const Pack& pack);
 
 }  // namespace basalt::models::gemma4

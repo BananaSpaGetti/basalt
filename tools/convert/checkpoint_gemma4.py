@@ -87,7 +87,7 @@ class Tensor:
 class Plan:
     """The pack's `gguf` tensors: the language model's, then the drafter's."""
 
-    def __init__(self, ck: C.Checkpoint, drafter: C.Checkpoint | None, mlp_nvfp4: bool = False):
+    def __init__(self, ck: C.Checkpoint, drafter: C.Checkpoint | None, mlp_nvfp4: bool = False, parts: str = ""):
         tc = ck.text
         self.ck, self.dr = ck, drafter
         mt = ck.config.get("model_type")
@@ -95,8 +95,7 @@ class Plan:
             raise S.ConvertError(f"config.json: model_type {mt} / {tc.get('model_type')}, expected one of "
                                  + ", ".join(f"{a} / {b}" for a, b in MODEL_TYPES.items()))
         tc = _normalize_text_config(tc)
-        for k, want in (("attention_bias", False), ("hidden_size_per_layer_input", 0), ("num_kv_shared_layers", 0),
-                        ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh")):
+        for k, want in (("attention_bias", False), ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh")):
             if tc.get(k, want) != want:
                 raise S.ConvertError(f"config.json: {k} = {tc.get(k)!r}; the engine runs {want!r}")
         if ("tie_word_embeddings" in tc and "tie_word_embeddings" in ck.config
@@ -122,12 +121,33 @@ class Plan:
         self.kinds = list(tc["layer_types"])
         self.moe = bool(tc.get("enable_moe_block"))
         self.kev = bool(tc.get("attention_k_eq_v"))
+        self.ple = int(tc.get("hidden_size_per_layer_input") or 0)
+        self.n_shared = int(tc.get("num_kv_shared_layers") or 0)
+        if self.ple and int(tc.get("vocab_size_per_layer_input", self.n_vocab)) != self.n_vocab:
+            raise S.ConvertError("config.json: vocab_size_per_layer_input differs from vocab_size")
+        if self.ple and self.moe:
+            raise S.ConvertError("config.json: per-layer inputs beside experts")
+        if self.n_shared and not 0 < self.n_shared <= self.n_layers - 2:
+            raise S.ConvertError(f"config.json: num_kv_shared_layers = {self.n_shared}")
+        self.first_shared = self.n_layers - self.n_shared
+        self.fp4_parts = parse_parts(parts, self.n_layers)
+        if mlp_nvfp4:
+            self.fp4_parts["mlp"] = set(range(self.n_layers))
         self.tensors: dict[str, Tensor] = {}
         P = TEXT
         self._f32("token_embd.weight", P + "embed_tokens.weight", [self.h, self.n_vocab], form="BF16")
         head_src = P + "embed_tokens.weight" if self.tied else "lm_head.weight"
-        self._f8("output.weight", head_src, [self.h, self.n_vocab], per_row=True)
+        if self.fp4_parts["head"]:
+            self._fp4("output.weight", head_src, [self.h, self.n_vocab])
+        else:
+            self._f8("output.weight", head_src, [self.h, self.n_vocab], per_row=True)
         self._f32("output_norm.weight", P + "norm.weight", [self.h])
+        skipped = set()
+        if self.ple:
+            W = self.ple * self.n_layers
+            self._f32("per_layer_token_embd.weight", P + "embed_tokens_per_layer.weight", [W, self.n_vocab], form="BF16")
+            self._f8("per_layer_model_proj.weight", P + "per_layer_model_projection.weight", [self.h, W])
+            self._f32("per_layer_proj_norm.weight", P + "per_layer_projection_norm.weight", [self.ple])
         for l in range(self.n_layers):
             full = self.kinds[l] == "full_attention"
             hd = int(tc["global_head_dim"] if full else tc["head_dim"])
@@ -136,18 +156,23 @@ class Plan:
             L = f"{P}layers.{l}."
             b = f"blk.{l}."
             self._f32(b + "attn_norm.weight", L + "input_layernorm.weight", [self.h])
-            self._f8(b + "attn_q.weight", L + "self_attn.q_proj.weight", [self.h, nq * hd])
-            self._f8(b + "attn_k.weight", L + "self_attn.k_proj.weight", [self.h, nkv * hd])
-            if not (full and self.kev):
-                self._f8(b + "attn_v.weight", L + "self_attn.v_proj.weight", [self.h, nkv * hd])
+            (self._fp4 if l in self.fp4_parts["attn"] else self._f8)(b + "attn_q.weight", L + "self_attn.q_proj.weight", [self.h, nq * hd])
+            if l >= self.first_shared:
+                skipped.update(L + "self_attn." + n + "_proj.weight" for n in ("k", "v"))
+            else:
+                (self._fp4 if l in self.fp4_parts["attn"] else self._f8)(b + "attn_k.weight", L + "self_attn.k_proj.weight", [self.h, nkv * hd])
+            if l >= self.first_shared:
+                pass
+            elif not (full and self.kev):
+                (self._fp4 if l in self.fp4_parts["attn"] else self._f8)(b + "attn_v.weight", L + "self_attn.v_proj.weight", [self.h, nkv * hd])
             elif L + "self_attn.v_proj.weight" in ck.t:
                 raise S.ConvertError(f"layer {l}: attention_k_eq_v with a v_proj")
-            self._f8(b + "attn_output.weight", L + "self_attn.o_proj.weight", [nq * hd, self.h])
+            (self._fp4 if l in self.fp4_parts["attn"] else self._f8)(b + "attn_output.weight", L + "self_attn.o_proj.weight", [nq * hd, self.h])
             self._f32(b + "attn_q_norm.weight", L + "self_attn.q_norm.weight", [hd])
             self._f32(b + "attn_k_norm.weight", L + "self_attn.k_norm.weight", [hd])
             self._f32(b + "post_attention_norm.weight", L + "post_attention_layernorm.weight", [self.h])
             self._f32(b + "ffn_norm.weight", L + "pre_feedforward_layernorm.weight", [self.h])
-            if mlp_nvfp4:
+            if l in self.fp4_parts["mlp"]:
                 self._fp4(b + "ffn_gate.weight", L + "mlp.gate_proj.weight", [self.h, self.ff])
                 self._fp4(b + "ffn_up.weight", L + "mlp.up_proj.weight", [self.h, self.ff])
                 self._fp4(b + "ffn_down.weight", L + "mlp.down_proj.weight", [self.ff, self.h])
@@ -157,6 +182,10 @@ class Plan:
                 self._f8(b + "ffn_down.weight", L + "mlp.down_proj.weight", [self.ff_pad, self.h], pad_cols=self.ff)
             self._f32(b + "post_ffw_norm.weight", L + "post_feedforward_layernorm.weight", [self.h])
             self._f32(b + "layer_scalar", L + "layer_scalar", [1])
+            if self.ple:
+                (self._fp4 if l in self.fp4_parts["ple"] else self._f8)(b + "inp_gate.weight", L + "per_layer_input_gate.weight", [self.h, self.ple])
+                (self._fp4 if l in self.fp4_parts["ple"] else self._f8)(b + "proj.weight", L + "per_layer_projection.weight", [self.ple, self.h])
+                self._f32(b + "post_norm.weight", L + "post_per_layer_input_norm.weight", [self.h])
             if self.moe:
                 self._f32(b + "post_ffw_norm_1.weight", L + "post_feedforward_layernorm_1.weight", [self.h])
                 self._f32(b + "post_ffw_norm_2.weight", L + "post_feedforward_layernorm_2.weight", [self.h])
@@ -167,7 +196,7 @@ class Plan:
         if drafter is not None:
             self._drafter(drafter)
         missing = [k for k in ck.t if k.startswith((P, "lm_head.")) and ".experts." not in k
-                   and ".router.per_expert_scale" not in k and ".router.scale" not in k
+                   and ".router.per_expert_scale" not in k and ".router.scale" not in k and k not in skipped
                    and not any(t.src == k for t in self.tensors.values())]
         if missing:
             raise S.ConvertError("checkpoint tensors with no pack counterpart: " + ", ".join(missing[:8]))
@@ -322,6 +351,19 @@ _F64_EXP_BIAS = np.uint64(8128)                       # (1023 - 7) << 3
 _F64_SUB_MAGIC = np.float64(1 << 43)                  # ULP 2^-9; rounds subnormal magnitudes to nearest even code
 _U64_49, _U64_1, _U64_15 = np.uint64(49), np.uint64(1), np.uint64(0xF)
 _U8_0, _U8_7 = np.uint8(0), np.uint8(7)
+
+def parse_parts(spec: str, n_layers: int) -> dict[str, set]:
+    out = {k: set() for k in ("head", "mlp", "attn", "ple")}
+    for item in filter(None, spec.split(",")):
+        part, _, layers = item.partition(":")
+        if part not in out:
+            raise S.ConvertError(f"--nvfp4-parts: {part!r} is not one of {', '.join(out)}")
+        got = set()
+        for r in filter(None, layers.split("+")):
+            lo, _, hi = r.partition("-")
+            got |= set(range(int(lo), int(hi or lo) + 1))
+        out[part] |= got or set(range(n_layers))
+    return out
 
 def _f8_scale(amax: float) -> float:
     return float(np.float32(amax) / np.float32(448)) if amax > 0 else 1.0
@@ -677,7 +719,7 @@ def build(a, Job, fingerprint, die) -> None:
     try:
         ck = C.Checkpoint(a.checkpoint, single=(pathlib.Path(a.checkpoint) / "model.safetensors").is_file())
         dr = C.Checkpoint(a.drafter, single=True) if a.drafter else None
-        plan = Plan(ck, dr, a.mlp_nvfp4)
+        plan = Plan(ck, dr, a.mlp_nvfp4, a.nvfp4_parts or "")
         experts = Experts(ck, frozenset(parse_layers(a.experts_mxfp8))) if plan.moe else None
         name = a.name or "Gemma 4"
         kv = model_kv(ck, dr, name)

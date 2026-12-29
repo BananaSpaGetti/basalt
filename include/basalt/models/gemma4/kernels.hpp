@@ -167,6 +167,8 @@ void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int widt
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// out[r][i] = gelu_tanh(g[r][i]) * u[r][i] for i < n, 0 for n <= i < ld (the padding the next product reads).
 void gelu_mul(const float* g, const float* u, int rows, int n, int64_t ld_gu, int64_t ld, float* out, void* stream);
+void ple_combine(const uint16_t* table, const int32_t* tokens, const float* proj, const float* norm_w, int rows, int layers,
+                 int width, float table_scale, float proj_scale, float eps, float* out, void* stream);
 /// gelu_mul (ld_gu = ld) and the rounding of its rows for the prompt's down product in one kernel that reads g and u once
 /// and writes no fp32 row. The bytes of `act` are those of prefill::fp4_dense::quantize over gelu_mul's rows, the token
 /// scales in `gs`; with `gs` null, those of prefill::fp8::quantize. g, u and act are 16-byte aligned, act neither g nor u.

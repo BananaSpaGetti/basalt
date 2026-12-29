@@ -70,6 +70,30 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint16_t* table, 
         out[(size_t) r * width + i] = __uint_as_float((uint32_t) row[i] << 16) * scale;
 }
 
+__global__ void __launch_bounds__(kThreads) ple_combine_kernel(const uint16_t* table, const int32_t* __restrict__ tokens,
+                                                                 const float* __restrict__ proj, const float* __restrict__ norm_w,
+                                                                 int rows, int layers, int width, float table_scale,
+                                                                 float proj_scale, float eps, float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int l = blockIdx.x, r = blockIdx.y;
+    const size_t W = (size_t) layers * width;
+    const float* p = proj + (size_t) r * W + (size_t) l * width;
+    const uint16_t* e = table + (size_t) tokens[r] * W + (size_t) l * width;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float v = p[i] * proj_scale;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum<kThreads>(ss) / (float) width + eps);
+    float* o = out + ((size_t) l * rows + r) * width;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float y = p[i] * proj_scale * inv * norm_w[i];
+        const float t = __uint_as_float((uint32_t) e[i] << 16) * table_scale;
+        o[i] = (y + t) * 0.70710678118654752f;
+    }
+}
+
 __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ x, const float* __restrict__ y,
                                                              const float* __restrict__ w, float eps, int width) {
     bk::pdl_wait();
@@ -341,6 +365,14 @@ void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int widt
     if (rows <= 0) return;
     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, table, tokens, width, scale, out);
     check("embed_rows");
+}
+
+void ple_combine(const uint16_t* table, const int32_t* tokens, const float* proj, const float* norm_w, int rows, int layers,
+                 int width, float table_scale, float proj_scale, float eps, float* out, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(ple_combine_kernel, dim3((unsigned) layers, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, table,
+                   tokens, proj, norm_w, rows, layers, width, table_scale, proj_scale, eps, out);
+    check("ple_combine");
 }
 
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {

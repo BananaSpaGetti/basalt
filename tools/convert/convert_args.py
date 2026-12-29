@@ -128,6 +128,8 @@ def parse_args(description):
     ap.add_argument("--head", choices=("fp8", "nvfp4"),
                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
                          "(default) or to NVFP4")
+    ap.add_argument("--nvfp4-parts", metavar="SPEC", default="",
+                    help="gemma4 --checkpoint: head, mlp, attn, ple as NVFP4, each with optional layers (mlp:0-23+30)")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")

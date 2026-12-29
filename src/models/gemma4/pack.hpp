@@ -32,8 +32,14 @@ struct Geometry {
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer
     DrafterGeometry drafter;
+    int n_ple = 0;
+    int n_shared = 0;
 
     bool moe() const { return n_expert > 0; }
+    int first_shared() const { return n_layers - n_shared; }
+    bool has_kv(int l) const { return l < first_shared(); }
+    int kv_source(int l) const { return has_kv(l) ? l : first_shared() - (swa[(size_t) l] ? 2 : 1); }
+    int64_t ple_width() const { return (int64_t) n_ple * n_layers; }
     /// Layer l's attention shape: a window layer rotates every pair; a full layer the partial factor's share, and with
     /// k_eq_v keeps one cache.
     LayerShape shape(int l) const {

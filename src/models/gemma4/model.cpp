@@ -54,6 +54,7 @@ const char* kv_name(KvType t) {
 }
 
 uint64_t layer_cache_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
+    if (!g.has_kv(l)) return 0;
     const LayerShape s = g.shape(l);
     const uint64_t cell = (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv) * (s.one ? 1 : 2);
     return cell * (s.window > 0 ? (uint64_t) s.window + kChunk : (uint64_t) context);
@@ -72,6 +73,7 @@ bool pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     ring.clear();
     ring_cap = 0;
     for (int l = 0; l < g.n_layers; ++l) {
+        if (!g.has_kv(l)) continue;
         const LayerShape s = g.shape(l);
         const uint64_t cell = (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv);
         std::vector<uint64_t>& to = s.window > 0 ? ring : full;
@@ -124,7 +126,21 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int
     return s;
 }
 
-void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets) {
+bool any_nvfp4(const Pack& pack) {
+    const auto fp4 = [&](const std::string& name) {
+        const TensorRef* t = pack.find(name + ".weight");
+        return t && t->type == kTypeNvfp4Planes;
+    };
+    if (fp4("output") || fp4("per_layer_model_proj")) return true;
+    for (int l = 0; l < pack.geo.n_layers; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        for (const char* n : {"attn_q", "attn_output", "ffn_gate", "ffn_down", "inp_gate", "proj"})
+            if (fp4(b + n)) return true;
+    }
+    return false;
+}
+
+void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t R, size_t& partial, size_t& tickets) {
     namespace wg = basalt::kernels::wgemm;
     partial = tickets = 0;
     if (!mlp_nvfp4) return;
@@ -137,12 +153,45 @@ void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& 
     dn.fmt = wg::Format::Nvfp4;
     dn.K = n_ff_pad;
     dn.m[0].rows = g.n_embd;
-    for (const wg::Call* c : {&gu, &dn}) {
+    const auto need = [&](const wg::Call& c) {
         size_t p = 0, t = 0;
-        wg::workspace_need(*c, p, t);
+        wg::workspace_need(c, p, t);
         partial = std::max(partial, p);
         tickets = std::max(tickets, t);
+    };
+    need(gu);
+    need(dn);
+    const auto one = [&](int64_t rows, int64_t K) {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = K;
+        c.m[0].rows = rows;
+        c.n = 1;
+        need(c);
+    };
+    for (int l = 0; l < g.n_layers; ++l) {
+        const LayerShape s = g.shape(l);
+        const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
+        if (qd % 256 || kd % 128 || g.n_embd % 256) continue;
+        one(qd, g.n_embd);
+        one(g.n_embd, qd);
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = g.n_embd;
+        c.m[0].rows = qd;
+        c.m[1].rows = c.m[2].rows = kd;
+        c.n = s.one ? 2 : 3;
+        need(c);
     }
+    if (g.n_vocab % 128 == 0 && g.n_embd % 256 == 0) one(g.n_vocab, g.n_embd);
+    if (g.n_ple > 0 && g.n_ple % 256 == 0) {
+        one(g.ple_width(), g.n_embd);
+        one(g.n_ple, g.n_embd);
+        one(g.n_embd, g.n_ple);
+    }
+    const size_t groups = (size_t) std::max<int64_t>(1, (R + 15) / 16);
+    partial *= groups;
+    tickets *= groups;
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions) {
@@ -152,7 +201,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
     const auto experts = [&](uint64_t R) { return g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (64ull << 20) : 0; };
     const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;   // (in groups of kRows rows)
     size_t ws_p = 0, ws_t = 0;
-    mlp_workspace(g, n_ff_pad, mlp_nvfp4, ws_p, ws_t);
+    mlp_workspace(g, n_ff_pad, mlp_nvfp4, window_rows(sessions, true), ws_p, ws_t);
     // batch windows of the sessions' rows (window_rows: up to kBatchRows) and a decode window's rows for a short prompt
     // piece read beside them (no head); one session runs no batch window: neither their logits nor the scratch beside them
     const uint64_t R = (uint64_t) window_rows(sessions, true);
@@ -260,6 +309,7 @@ Gemma4Model::~Gemma4Model() {
     if (tier_rows_) cudaFreeHost(tier_rows_);
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
+    if (ple_host_) cudaFreeHost(ple_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -292,13 +342,14 @@ float* Gemma4Model::small(const std::string& name, uint64_t floats, core::LoadPl
 }
 
 bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
-                      std::string& err, bool per_row, bool nvfp4) {
+                      std::string& err, bool per_row) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
+    const bool nvfp4 = t && t->type == kTypeNvfp4Planes;
     const int type = nvfp4 ? kTypeNvfp4Planes : kTypeF8;
     const uint64_t want = nvfp4 ? (uint64_t) nvfp4p::bytes(rows, K) : (uint64_t) rows * K;
     if (!t || t->type != type || t->bytes != want || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
-        (nvfp4 && !nvfp4p::fits(rows, K))) {
+        (nvfp4 && (!nvfp4p::fits(rows, K) || rows % 128 || K % 256))) {
         err = name + ".weight" + (t ? std::string(" is not ") + (nvfp4 ? "NVFP4_PLANES" : "F8_E4M3") + " [" + std::to_string(rows) +
                                           "][" + std::to_string(K) + "]"
                                     : " is missing");
@@ -321,7 +372,7 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
     m.K = K;
     m.fmt = nvfp4 ? basalt::kernels::wgemm::Format::Nvfp4 : basalt::kernels::wgemm::Format::F8;
     weight_bytes_ += t->bytes;
-    m.scale = small(name + ".scale", per_row ? (uint64_t) rows : 1, reads, file, err);
+    m.scale = small(name + ".scale", per_row && !nvfp4 ? (uint64_t) rows : 1, reads, file, err);
     return m.scale != nullptr;
 }
 
@@ -370,9 +421,26 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
+    if (g.n_ple > 0) {
+        const int64_t W = g.ple_width();
+        const TensorRef* t = pack_.find("per_layer_token_embd.weight");
+        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * W * 2) return fail("per_layer_token_embd.weight is not BF16 [width][n_vocab]");
+        core::LoadItem it;
+        it.file = file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        core::MappedTable tab;
+        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", "the per-layer token embedding",
+                                        [&](uint64_t b) { return device_buf(b); }, tab, err))
+            return fail(err);
+        ple_host_ = static_cast<uint16_t*>(tab.host);
+        ple_dev_ = static_cast<uint16_t*>(tab.dev);
+        reads.add(it);
+        if (!mat("per_layer_model_proj", W, E, reads, file, ple_proj_, err)) return fail(err);
+        if (!(ple_proj_norm_ = small("per_layer_proj_norm.weight", (uint64_t) g.n_ple, reads, file, err))) return fail(err);
+    }
     if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
-    const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
-    mlp_nvfp4_ = down0 && down0->type == kTypeNvfp4Planes;
+    mlp_nvfp4_ = any_nvfp4(pack_);
     if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
     {   // the router input's unweighted norm
         std::vector<float> one((size_t) E, 1.f);
@@ -413,18 +481,23 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         const uint64_t before = weight_bytes_;
         const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd, kd = (int64_t) w.sh.n_kv * w.sh.hd;
         auto S = [&](const char* suffix, uint64_t floats) { return small(b + suffix, floats, reads, file, err); };
-        if (!mat(b + "attn_q", qd, E, reads, file, w.q, err) || !mat(b + "attn_k", kd, E, reads, file, w.k, err) ||
-            (!w.sh.one && !mat(b + "attn_v", kd, E, reads, file, w.v, err)) ||
+        const bool own = g.has_kv(l);
+        if (!mat(b + "attn_q", qd, E, reads, file, w.q, err) || (own && !mat(b + "attn_k", kd, E, reads, file, w.k, err)) ||
+            (own && !w.sh.one && !mat(b + "attn_v", kd, E, reads, file, w.v, err)) ||
             !mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
-            !mat(b + "ffn_gate", n_ff_pad_, E, reads, file, w.gate, err, false, mlp_nvfp4_) ||
-            !mat(b + "ffn_up", n_ff_pad_, E, reads, file, w.up, err, false, mlp_nvfp4_) ||
-            !mat(b + "ffn_down", E, n_ff_pad_, reads, file, w.down, err, false, mlp_nvfp4_))
+            !mat(b + "ffn_gate", n_ff_pad_, E, reads, file, w.gate, err) ||
+            !mat(b + "ffn_up", n_ff_pad_, E, reads, file, w.up, err) ||
+            !mat(b + "ffn_down", E, n_ff_pad_, reads, file, w.down, err))
             return fail(err);
         layer_bytes_.push_back(weight_bytes_ - before);
         if (!(w.attn_norm = S("attn_norm.weight", (uint64_t) E)) || !(w.q_norm = S("attn_q_norm.weight", (uint64_t) w.sh.hd)) ||
             !(w.k_norm = S("attn_k_norm.weight", (uint64_t) w.sh.hd)) || !(w.post_attn = S("post_attention_norm.weight", (uint64_t) E)) ||
             !(w.ffn_norm = S("ffn_norm.weight", (uint64_t) E)) || !(w.post_ffw = S("post_ffw_norm.weight", (uint64_t) E)) ||
             !(w.scalar = S("layer_scalar", 1)))
+            return fail(err);
+        if (g.n_ple > 0 && (!mat(b + "inp_gate", g.n_ple, E, reads, file, w.ple_gate, err) ||
+                            !mat(b + "proj", E, g.n_ple, reads, file, w.ple_proj, err) ||
+                            !(w.ple_norm = S("post_norm.weight", (uint64_t) E))))
             return fail(err);
         if (!g.moe()) continue;
         if (!(w.post_ffw1 = S("post_ffw_norm_1.weight", (uint64_t) E)) || !(w.post_ffw2 = S("post_ffw_norm_2.weight", (uint64_t) E)) ||
@@ -555,7 +628,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                       (double) tier_->ram_bytes() / (double) kGiB);
     basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s; context "
                       "%lld x %llu sessions, %s KV",
-                      (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
+                      (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8 and NVFP4" : "FP8", ex,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
                       (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     return {};
@@ -644,7 +717,7 @@ uint64_t Gemma4Model::position_bytes() const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) {
+        if (!g.swa[(size_t) l] && g.has_kv(l)) {
             const LayerShape s = g.shape(l);
             n += (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv_) * (s.one ? 1 : 2);
         }
@@ -774,7 +847,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     const int64_t n_ff_pad = (int64_t) down0->shape[0];
-    const bool mlp_nvfp4 = down0->type == kTypeNvfp4Planes;
+    const bool mlp_nvfp4 = any_nvfp4(pack);
     bool mxfp8 = false;
     for (const ExpertLayer& el : pack.experts) mxfp8 = mxfp8 || el.gu_type == kTypeMxfp8;
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
@@ -786,7 +859,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) {
+        if (!g.swa[(size_t) l] && g.has_kv(l)) {
             const LayerShape s = g.shape(l);
             c.kv_per_token += (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv) * (s.one ? 1 : 2);
         }

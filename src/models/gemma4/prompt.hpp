@@ -21,6 +21,7 @@
 namespace basalt::models::gemma4 {
 
 class Gemma4Model;
+struct Mat;
 struct Geometry;
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
@@ -69,6 +70,9 @@ private:
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr, *xn_ = nullptr;   // [C][E]
+    float *ple_ = nullptr, *pproj_ = nullptr, *pg_ = nullptr;
+    void ple_inputs(int rows, cudaStream_t st);
+    void product(const Mat& m, const float* x, int rows, float* dst, cudaStream_t st);
     float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr, *att_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]
     void* act_ = nullptr;                                                     // FP8 activations

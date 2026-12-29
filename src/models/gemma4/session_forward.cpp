@@ -127,24 +127,37 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
     const int32_t* pos = x.io + x.R;
     bk::PdlScope pdl(true, true);
     embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+    const int P = g_.n_ple;
+    if (P > 0) {
+        const Mat& pm = m_.ple_model_proj();
+        wg::pack(x.x, E, E, rows, x.act, stream_);
+        product(pm, x.pproj, pm.rows, rows);
+        ple_combine(m_.ple_table(), tok, x.pproj, m_.ple_proj_norm(), rows, g_.n_layers, P, std::sqrt((float) P),
+                    1.0f / std::sqrt((float) E), g_.rms_eps, x.ple, stream_);
+    }
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
+        const bool own = g_.has_kv(l);
         {
             wg::Call c;
-            c.fmt = wg::Format::F8;
+            c.fmt = w.q.fmt;
             c.K = E;
             c.m[0] = {w.q.w, w.q.rows, w.q.scale, x.q, qd};
-            c.m[1] = {w.k.w, w.k.rows, w.k.scale, x.k, kd};
-            c.n = 2;
-            if (!s.one) {
+            c.n = 1;
+            if (own) {
+                c.m[1] = {w.k.w, w.k.rows, w.k.scale, x.k, kd};
+                c.n = 2;
+            }
+            if (own && !s.one) {
                 c.m[2] = {w.v.w, w.v.rows, w.v.scale, x.v, kd};
                 c.n = 3;
             }
             wg::gemm(c, x.act, rows, x.ws, stream_);
         }
+        const LayerWeights& kw = m_.layer(g_.kv_source(l));
         Prep p;
         p.q = x.q, p.k = x.k, p.v = x.v, p.ldq = qd, p.ldk = kd, p.ldv = kd;
         p.pos = pos;
@@ -153,9 +166,10 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         p.kv_type = m_.kv_type();
         p.q_out = x.qp;
         p.kv = kv_segs(l);
+        p.q_only = !own;
         attn_prep(p, rows, stream_);
         Attn a;
-        a.q = x.qp, a.pos = pos, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m_.kv_type();
+        a.q = x.qp, a.pos = pos, a.k_norm = kw.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m_.kv_type();
         a.kv = p.kv;
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
@@ -199,6 +213,16 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
         product(w.down, x.mlp, E, rows);
         if (g_.moe()) cudaStreamWaitEvent(stream_, join_ev_, 0);
+        if (P > 0) {
+            FfnEnd f1 = fe;
+            f1.scalar = m_.ones();
+            ffn_end(f1, rows, E, stream_);
+            wg::pack(x.x, E, E, rows, x.act, stream_);
+            product(w.ple_gate, x.pg, P, rows);
+            gelu_pack(x.pg, x.ple + (size_t) l * rows * P, rows, P, P, P, x.act, stream_);
+            product(w.ple_proj, x.tmp, E, rows);
+            fe.mlp = x.tmp, fe.n_post = w.ple_norm;
+        }
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
             fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
         } else {
@@ -212,10 +236,11 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
     {
         const Mat& hm = m_.head();
         wg::Call c;
-        c.fmt = wg::Format::F8;
+        const bool f8 = hm.fmt == wg::Format::F8;
+        c.fmt = hm.fmt;
         c.K = hm.K;
-        c.m[0] = {hm.w, hm.rows, nullptr, logits, (int64_t) g_.n_vocab};
-        c.m[0].row_scales = hm.scale;
+        c.m[0] = {hm.w, hm.rows, f8 ? nullptr : hm.scale, logits, (int64_t) g_.n_vocab};
+        if (f8) c.m[0].row_scales = hm.scale;
         c.n = 1;
         wg::gemm(c, x.act, head, x.ws, stream_);
     }
