@@ -1,3 +1,5 @@
+> **Our own version of Basalt.** Based on [jesdga95/basalt](https://github.com/jesdga95/basalt) v0.12.0, by Jesus Gulfo and the Basalt contributors. This is not the official project: for releases, help and donations go there. What is different here: [CHANGES-FROM-UPSTREAM.md](CHANGES-FROM-UPSTREAM.md).
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
