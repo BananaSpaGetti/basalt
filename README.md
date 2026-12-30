@@ -60,7 +60,7 @@ Install Docker and the NVIDIA container runtime on the host. From a clean checko
 configuration or secrets. It includes the Python environment, cuBLAS and FFmpeg runtime libraries.
 
 ```sh
-git clone https://github.com/jesdga95/basalt
+git clone https://github.com/BananaSpaGetti/basalt
 cd basalt
 docker build -t basalt .
 mkdir -p appdata/basalt models
@@ -74,7 +74,7 @@ See [architecture IDs](docs/building.md#building-only-some-models) for other cho
 The release preset creates `.venv` and fetches uv if needed.
 
 ```sh
-git clone https://github.com/jesdga95/basalt
+git clone https://github.com/BananaSpaGetti/basalt
 cd basalt
 cmake --workflow --preset release       # default models: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
 ```
